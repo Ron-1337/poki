@@ -1,0 +1,351 @@
+# Standalone fork CI for building unsigned Poki IPAs (external + local) and running core
+# PokiTests on GitHub-hosted macos-latest without requiring the pinned Xcode 27 release toolchain.
+name: Fork IPA CI
+
+on:
+  push:
+    branches:
+      - 'ci/**'
+  workflow_dispatch:
+
+concurrency:
+  group: fork-ipa-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode and verify Metal Toolchain
+        run: |
+          set -euo pipefail
+          has_metal() {
+            local said
+            said="$(xcrun metal --version 2>&1 || true)"
+            case "$said" in
+              *"missing Metal Toolchain"*|*"unable to find utility"*) return 1 ;;
+            esac
+            return 0
+          }
+          ls -ld /Applications/Xcode*.app 2>/dev/null || true
+          XCODE="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! has_metal; then
+            echo "$XCODE has no Metal Toolchain on this runner: downloading it"
+            xcodebuild -downloadComponent MetalToolchain
+            if ! has_metal; then
+              echo "::error::The Metal Toolchain is missing for $XCODE and could not be downloaded."
+              exit 1
+            fi
+          fi
+
+      - id: rust
+        name: Cache PokiLauncher (aarch64-apple-ios)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/launcher/target
+          key: fork-launcher-ios-${{ hashFiles('native/launcher/src/**', 'native/launcher/include/**', 'native/launcher/Cargo.*', 'native/launcher/fetch-idevice.sh', 'native/patches/**', 'bin/setup', 'desktop/core/src/**', 'desktop/core/Cargo.*') }}
+          restore-keys: fork-launcher-ios-
+
+      - name: Build PokiLauncher (aarch64-apple-ios)
+        if: steps.rust.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          native/launcher/fetch-idevice.sh
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add aarch64-apple-ios
+          cargo build --release --locked --target aarch64-apple-ios --manifest-path native/launcher/Cargo.toml
+          ls -la native/launcher/target/aarch64-apple-ios/release/libpoki_launcher.a
+
+      - id: codex-voice
+        name: Cache Codex Voice (aarch64-apple-ios)
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a
+            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a.sha256
+          key: fork-codex-voice-ios-v1-${{ hashFiles('native/codex-voice/build.sh', 'native/codex-voice/Cargo.toml', 'native/codex-voice/src/**', 'native/codex-voice/poki_codex_voice.h') }}
+
+      - name: Build Codex Voice (aarch64-apple-ios)
+        if: steps.codex-voice.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update && rustup default stable
+          native/codex-voice/build.sh build aarch64-apple-ios
+          ls -la build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a
+
+      - name: Generate assets and Xcode projects
+        run: |
+          set -euo pipefail
+          native/ios-app/scripts/make-assets.sh
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate --spec native/ios-app/project.yml
+          xcodegen generate --spec native/ios-app/project-external.yml
+
+      - name: Build and package unsigned IPAs (external and local)
+        run: |
+          set -euo pipefail
+          mkdir -p build out
+          VERSION="$(tr -d ' \n' < native/ios-app/VERSION)"
+          BUILD="${GITHUB_RUN_NUMBER}"
+          for edition in external local; do
+            project=Poki
+            ipa=Poki-unsigned.ipa
+            if [ "$edition" = external ]; then
+              project=PokiExternal
+              ipa=Poki-external-unsigned.ipa
+            fi
+            echo "::group::$edition edition ($project)"
+            set +e
+            xcodebuild build \
+              -project "native/ios-app/$project.xcodeproj" \
+              -scheme Poki \
+              -configuration Release \
+              -destination generic/platform=iOS \
+              -derivedDataPath "build/app-$edition" \
+              -clonedSourcePackagesDirPath build/spm \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              ARCHS=arm64 \
+              MARKETING_VERSION="$VERSION" \
+              CURRENT_PROJECT_VERSION="$BUILD" \
+              2>&1 | tee "build/app-$edition.log" \
+              | grep --line-buffered -E "error:|BUILD (SUCCEEDED|FAILED)|\*\* |^=== BUILD TARGET|^PhaseScriptExecution |^SwiftDriver |^Ld "
+            build_status=${PIPESTATUS[0]}
+            set -e
+            if [ "$build_status" -ne 0 ]; then
+              echo "::error::xcodebuild failed for $edition (exit $build_status)"
+              grep -B2 -A6 "error:" "build/app-$edition.log" | head -120 || tail -n 80 "build/app-$edition.log"
+              exit "$build_status"
+            fi
+            native/ios-app/scripts/package-app.sh \
+              "build/app-$edition/Build/Products/Release-iphoneos/Poki.app" \
+              "$edition" "out/$ipa" "$VERSION" "$BUILD"
+            python3 native/ios-app/scripts/export-signing.py \
+              "build/app-$edition/Build/Products/Release-iphoneos/Poki.app" \
+              "$edition" "out/signing/$edition"
+            echo "::endgroup::"
+          done
+          ditto -c -k --keepParent out/signing out/Poki-signing.zip
+          (cd out && shasum -a 256 *.ipa | tee SHA256SUMS)
+          for ipa in out/Poki-external-unsigned.ipa out/Poki-unsigned.ipa; do
+            unzip -p "$ipa" Payload/Poki.app/Info.plist > build/ipa-Info.plist
+            V=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/ipa-Info.plist)
+            B=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/ipa-Info.plist)
+            echo "$ipa: Poki $V ($B)"
+            test "$V" = "$VERSION" && test "$B" = "$BUILD"
+          done
+
+      - name: Upload unsigned IPAs
+        uses: actions/upload-artifact@v4
+        with:
+          name: Poki-unsigned
+          path: out/
+          if-no-files-found: error
+
+      - name: Upload IPA build logs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ipa-build-logs
+          path: build/*.log
+          if-no-files-found: ignore
+
+  unit-tests:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode and verify Metal Toolchain
+        run: |
+          set -euo pipefail
+          has_metal() {
+            local said
+            said="$(xcrun metal --version 2>&1 || true)"
+            case "$said" in
+              *"missing Metal Toolchain"*|*"unable to find utility"*) return 1 ;;
+            esac
+            return 0
+          }
+          ls -ld /Applications/Xcode*.app 2>/dev/null || true
+          XCODE="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          if ! has_metal; then
+            echo "$XCODE has no Metal Toolchain on this runner: downloading it"
+            xcodebuild -downloadComponent MetalToolchain
+            if ! has_metal; then
+              echo "::error::The Metal Toolchain is missing for $XCODE and could not be downloaded."
+              exit 1
+            fi
+          fi
+
+      - id: rust
+        name: Cache PokiLauncher (aarch64-apple-ios-sim)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/launcher/target
+          key: fork-launcher-sim-${{ hashFiles('native/launcher/src/**', 'native/launcher/include/**', 'native/launcher/Cargo.*', 'native/launcher/fetch-idevice.sh', 'native/patches/**', 'bin/setup', 'desktop/core/src/**', 'desktop/core/Cargo.*') }}
+          restore-keys: fork-launcher-sim-
+
+      - name: Build PokiLauncher (aarch64-apple-ios-sim)
+        if: steps.rust.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          native/launcher/fetch-idevice.sh
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add aarch64-apple-ios-sim
+          cargo build --release --locked --target aarch64-apple-ios-sim --manifest-path native/launcher/Cargo.toml
+          ls -la native/launcher/target/aarch64-apple-ios-sim/release/libpoki_launcher.a
+
+      - id: codex-voice
+        name: Cache Codex Voice (aarch64-apple-ios-sim)
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/codex-voice/aarch64-apple-ios-sim/target/aarch64-apple-ios-sim/release/libpoki_codex_voice.a
+            build/codex-voice/aarch64-apple-ios-sim/target/aarch64-apple-ios-sim/release/libpoki_codex_voice.a.sha256
+          key: fork-codex-voice-sim-v1-${{ hashFiles('native/codex-voice/build.sh', 'native/codex-voice/Cargo.toml', 'native/codex-voice/src/**', 'native/codex-voice/poki_codex_voice.h') }}
+
+      - name: Build Codex Voice (aarch64-apple-ios-sim)
+        if: steps.codex-voice.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update && rustup default stable
+          native/codex-voice/build.sh build aarch64-apple-ios-sim
+          ls -la build/codex-voice/aarch64-apple-ios-sim/target/aarch64-apple-ios-sim/release/libpoki_codex_voice.a
+
+      - name: Generate assets and Xcode project
+        run: |
+          set -euo pipefail
+          native/ios-app/scripts/make-assets.sh
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate --spec native/ios-app/project.yml
+
+      - name: Boot iPhone Simulator
+        run: |
+          set -euo pipefail
+          SDK_VERSION="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          UDID="$(python3 - "$SDK_VERSION" <<'PY'
+          import json, subprocess, sys
+
+          sdk = tuple(int(v) for v in sys.argv[1].split("."))
+          devices_by_runtime = json.loads(
+              subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
+          )["devices"]
+
+          def runtime_version(runtime_id):
+              if "iOS-" not in runtime_id:
+                  return None
+              parts = runtime_id.rsplit("iOS-", 1)[1].split("-")
+              try:
+                  return tuple(int(p) for p in parts)
+              except ValueError:
+                  return None
+
+          eligible = sorted(
+              (
+                  (runtime_version(r), r)
+                  for r in devices_by_runtime
+                  if runtime_version(r) is not None and runtime_version(r) <= sdk
+              ),
+              reverse=True,
+          )
+          phones = [
+              d
+              for _, r in eligible
+              for d in devices_by_runtime[r]
+              if d.get("isAvailable", True) and d["name"].startswith("iPhone")
+          ]
+          pro = [d for d in phones if "Pro" in d["name"] and "Max" not in d["name"]]
+          if pro or phones:
+              chosen = (pro or phones)[0]
+              print(f"Selected existing simulator: {chosen['name']} ({chosen['udid']})", file=sys.stderr)
+              print(chosen["udid"])
+              sys.exit(0)
+
+          runtimes = json.loads(
+              subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "-j"])
+          )["runtimes"]
+          ios_runtimes = [
+              (tuple(int(v) for v in r["version"].split(".")), r["identifier"])
+              for r in runtimes
+              if r.get("isAvailable") and r.get("platform") == "iOS"
+              and tuple(int(v) for v in r["version"].split(".")) <= sdk
+          ]
+          if not ios_runtimes:
+              raise SystemExit(f"No available iOS Simulator runtime <= SDK {sys.argv[1]}")
+          runtime_id = sorted(ios_runtimes, reverse=True)[0][1]
+          devicetypes = json.loads(
+              subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "-j"])
+          )["devicetypes"]
+          iphone_types = [d for d in devicetypes if d["name"].startswith("iPhone")]
+          pro_types = [d for d in iphone_types if "Pro" in d["name"] and "Max" not in d["name"]]
+          device_type = (pro_types or iphone_types)[-1]["identifier"]
+          udid = subprocess.check_output(
+              ["xcrun", "simctl", "create", "poki-unit-tests", device_type, runtime_id],
+              text=True,
+          ).strip()
+          print(f"Created simulator: {device_type} / {runtime_id} ({udid})", file=sys.stderr)
+          print(udid)
+          PY
+          )"
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+
+      - name: Run SIWC and core PokiTests
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          set +e
+          xcodebuild test \
+            -project native/ios-app/Poki.xcodeproj \
+            -scheme Poki \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath build/sim \
+            -only-testing:PokiTests/ChatGPTSignInTests \
+            -only-testing:PokiTests/ChatGPTBrowserSessionTests \
+            -only-testing:PokiTests/ModelListsTests \
+            -only-testing:PokiTests/ModelUsesTests \
+            -only-testing:PokiTests/CodexKeychainMigrationTests \
+            -only-testing:PokiTests/VoiceModelTests \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            ARCHS=arm64 \
+            2>&1 | tee build/tests.log \
+            | grep --line-buffered -E "Test Suite|Test Case|error:|failed|passed|TEST (SUCCEEDED|FAILED)|\*\* "
+          test_status=${PIPESTATUS[0]}
+          set -e
+          if [ "$test_status" -ne 0 ] || ! grep -q "TEST SUCCEEDED" build/tests.log; then
+            echo "::error::xcodebuild test failed (exit $test_status)"
+            grep -B2 -A6 -E "error:|failed \(" build/tests.log | head -120 || tail -n 80 build/tests.log
+            exit 1
+          fi
+
+      - name: Upload unit test log
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-test-log
+          path: build/tests.log
+          if-no-files-found: ignore
