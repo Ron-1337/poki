@@ -56312,6 +56312,150 @@
           }
         }
       }
+    },
+    "Authorize ChatGPT Live Voice to talk with Poki using your ChatGPT subscription. Your sign-in stays in this iPhone’s Keychain.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授权 ChatGPT 实时语音，以使用你的 ChatGPT 套餐与 Poki 语音对话。登录信息保存在这台 iPhone 的钥匙串中。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授權 ChatGPT 即時語音，以使用你的 ChatGPT 方案與 Poki 語音對話。登入資訊保存在這部 iPhone 的鑰匙圈中。"
+          }
+        }
+      }
+    },
+    "Authorize Live Voice": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授权实时语音"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "授權即時語音"
+          }
+        }
+      }
+    },
+    "Not Authorized": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未授权"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未授權"
+          }
+        }
+      }
+    },
+    "Poki uses ChatGPT Live Voice when ChatGPT is selected as your chat or voice account. Choose from ChatGPT’s official voices.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当 ChatGPT 被选为聊天或语音账号时，Poki 会使用 ChatGPT 实时语音。可从 ChatGPT 官方声音中选择。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "當 ChatGPT 被選為聊天或語音帳號時，Poki 會使用 ChatGPT 即時語音。可從 ChatGPT 官方聲音中選擇。"
+          }
+        }
+      }
+    },
+    "Sign Out of Live Voice": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出实时语音登录"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登出即時語音"
+          }
+        }
+      }
+    },
+    "Signed in for text chat and ChatGPT Live Voice.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已登录文字聊天与 ChatGPT 实时语音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已登入文字聊天與 ChatGPT 即時語音。"
+          }
+        }
+      }
+    },
+    "Signed in for text chat. Authorize Live Voice separately to use ChatGPT’s native live voice.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已登录文字聊天。如需使用 ChatGPT 原生实时语音，请单独授权实时语音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已登入文字聊天。如需使用 ChatGPT 原生即時語音，請單獨授權即時語音。"
+          }
+        }
+      }
+    },
+    "Text chat is signed in. Authorize ChatGPT Live Voice separately to talk with Poki using your ChatGPT plan.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字聊天已登录。请单独授权 ChatGPT 实时语音，以使用你的 ChatGPT 套餐与 Poki 语音对话。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字聊天已登入。請單獨授權 ChatGPT 即時語音，以使用你的 ChatGPT 方案與 Poki 語音對話。"
+          }
+        }
+      }
+    },
+    "Use your ChatGPT subscription for text chat. Live voice can be authorized separately. Your sign-in stays in this iPhone’s Keychain.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用你的 ChatGPT 套餐进行文字聊天，实时语音可按需单独授权。登录信息保存在这台 iPhone 的钥匙串中。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用你的 ChatGPT 方案進行文字聊天，即時語音可按需單獨授權。登入資訊保存在這部 iPhone 的鑰匙圈中。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

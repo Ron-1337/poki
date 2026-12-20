@@ -621,7 +621,7 @@ struct ModelTickList: View {
     private var refreshes: Bool {
         switch provider {
         case .local: false
-        // A ChatGPT sign-in has a model list only through Codex.
+        // ChatGPT lists its models via SIWC (/v1/models) or Codex once signed in.
         case .account(let p): (p != .chatgpt || ModelCatalog.listable().contains(.chatgpt)) && use != .decision
         case .custom: use != .decision
         }

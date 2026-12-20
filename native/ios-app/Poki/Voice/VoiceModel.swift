@@ -1298,7 +1298,8 @@ final class VoiceModel {
     }
 
     var usesChatGPTSubscription: Bool {
-        guard hasSubscriptionBridge, ChatGPTAccount.isSignedIn(storage: storage) else { return false }
+        guard hasSubscriptionBridge,
+              CodexAccount.hasStoredCredential(service: storage.codexService, home: storage.codexHome) else { return false }
         switch VoiceDirect.routePreference(in: storage) {
         case .chatgpt:
             return true

@@ -213,4 +213,69 @@ final class ModelListsTests: XCTestCase {
         let token = try TestKeychain.makeJWT(payload: ["https://api.openai.com/auth": ["chatgpt_account_id": "workspace-2", "chatgpt_account_is_fedramp": NSNull()], "exp": 4_102_444_800], alg: "none", typ: nil)
         XCTAssertEqual(CodexAccount.chatGPTAccountID(token), "workspace-2")
     }
+
+    func testSIWCModelsRequestTargetsOpenAIModelsEndpoint() throws {
+        let request = try XCTUnwrap(ModelCatalog.siwcModelsRequest(accessToken: "siwc-access-token"))
+        XCTAssertEqual(request.url?.absoluteString, "https://api.openai.com/v1/models")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer siwc-access-token")
+        XCTAssertNil(ModelCatalog.siwcModelsRequest(accessToken: "   "))
+    }
+
+    @MainActor
+    func testSIWCCredentialMakesChatGPTListableRefreshesTokenAndFetchesOpenAIModelsWithBuiltInFallback() async throws {
+        XCTAssertFalse(ModelCatalog.listable(storage: storage).contains(.chatgpt))
+
+        // Save an expired SIWC credential with a refresh token; no Codex credential exists.
+        try ChatGPTAccount.save(
+            OAuthCredentials(
+                refresh: "siwc-refresh-1",
+                access: "siwc-access-expired",
+                expires: Date().addingTimeInterval(-60).timeIntervalSince1970 * 1000,
+                clientId: "oaiapp_models_1"
+            ),
+            service: storage.keychainService
+        )
+        XCTAssertTrue(ModelCatalog.listable(storage: storage).contains(.chatgpt))
+
+        let refreshedTokenJSON = #"{"access_token":"siwc-access-fresh","refresh_token":"siwc-refresh-2","id_token":"siwc-id","scope":"chatgpt.tokens.use.direct","expires_in":3600}"#
+        let modelsJSON = #"{"object":"list","data":[{"id":"gpt-6.3-nova"},{"id":"gpt-realtime-2.1"},{"id":"text-embedding-4"}]}"#
+
+        let count = try await ModelServerStub.withStub(
+            additionalHosts: ["auth.openai.com", "api.openai.com"],
+            responder: { request, _ in
+                if request.url?.host == "auth.openai.com", request.url?.path == "/api/accounts/oauth/token" {
+                    return (200, "application/json", refreshedTokenJSON)
+                }
+                if request.url?.host == "api.openai.com", request.url?.path == "/v1/models" {
+                    return (200, "application/json", modelsJSON)
+                }
+                return (404, "application/json", "{}")
+            }
+        ) {
+            try await ModelCatalog.refresh(.chatgpt, storage: storage)
+        }
+
+        XCTAssertEqual(count, 1)
+        let listed = ModelCatalog.listed(.chatgpt, storage: storage).map(\.id)
+        XCTAssertEqual(listed, ["gpt-6.3-nova"])
+        let allIDs = ModelCatalog.all(.chatgpt, storage: storage).map(\.id)
+        XCTAssertTrue(allIDs.contains("gpt-6.1-terra"))
+        XCTAssertTrue(allIDs.contains("gpt-6.3-nova"))
+
+        // A subsequent 401 keeps built-in models intact and throws DiscoveryError.signIn.
+        try await ModelServerStub.withStub(
+            additionalHosts: ["api.openai.com"],
+            answer: (401, #"{"error":{"message":"unauthorized"}}"#)
+        ) {
+            do {
+                _ = try await ModelCatalog.refresh(.chatgpt, storage: storage)
+                XCTFail("Expected DiscoveryError.signIn on 401")
+            } catch let error as ModelCatalog.DiscoveryError {
+                XCTAssertEqual(error, .signIn)
+            }
+        }
+        let fallbackIDs = ModelCatalog.all(.chatgpt, storage: storage).map(\.id)
+        XCTAssertTrue(fallbackIDs.contains("gpt-6.1-terra"))
+        XCTAssertTrue(fallbackIDs.contains("gpt-6.2-sol"))
+    }
 }

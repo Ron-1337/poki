@@ -3,8 +3,12 @@ import Foundation
 import PiSwiftAI
 import SwiftUI
 
-/// New sign-ins share the Codex Keychain account for text and voice. Existing text-only sign-ins
-/// continue to work for text until their owner authorizes the shared account.
+/// ChatGPT account state across dual-track credentials:
+/// - Primary text sign-in: pure-Swift Sign in with ChatGPT (`ChatGPTSIWCOAuth`), stored in
+///   `ModelKeys` (`model-key.chatgpt`) and used for text chat, decisions, naming, Fast Voice,
+///   and dictation on `https://api.openai.com/v1/responses`.
+/// - Native Live Voice (Codex V3): optional on-demand Codex Keychain account (`CodexAccount`),
+///   which also serves as a fallback for text requests if no SIWC credential is stored.
 enum ChatGPTAccount {
     @MainActor private static var renewal: (service: String, stored: String, task: Task<String?, Never>)?
 
@@ -144,6 +148,33 @@ enum ChatGPTAccount {
         try ModelKeys.save(String(decoding: data, as: UTF8.self), for: .chatgpt, service: service)
     }
 
+    static var hasSIWCCredential: Bool {
+        hasSIWCCredential()
+    }
+
+    static func hasSIWCCredential(storage: PokiStorage) -> Bool {
+        hasSIWCCredential(service: storage.keychainService)
+    }
+
+    static func hasSIWCCredential(service: String = ModelKeys.defaultService) -> Bool {
+        ModelKeys.key(.chatgpt, service: service).flatMap(decode)?.clientId?.isEmpty == false
+    }
+
+    static var hasCodexVoiceCredential: Bool {
+        hasCodexVoiceCredential()
+    }
+
+    static func hasCodexVoiceCredential(storage: PokiStorage) -> Bool {
+        hasCodexVoiceCredential(codexService: storage.codexService, codexHome: storage.codexHome)
+    }
+
+    static func hasCodexVoiceCredential(
+        codexService: String = CodexAccount.defaultService,
+        codexHome: URL = CodexAccount.home
+    ) -> Bool {
+        CodexAccount.hasStoredCredential(service: codexService, home: codexHome)
+    }
+
     static var signedIn: Bool {
         isSignedIn()
     }
@@ -161,8 +192,8 @@ enum ChatGPTAccount {
         codexHome: URL = CodexAccount.home,
         modelKeysService: String = ModelKeys.defaultService
     ) -> Bool {
-        CodexAccount.hasStoredCredential(service: codexService, home: codexHome)
-            || ModelKeys.key(.chatgpt, service: modelKeysService).flatMap(decode)?.clientId?.isEmpty == false
+        hasSIWCCredential(service: modelKeysService)
+            || CodexAccount.hasStoredCredential(service: codexService, home: codexHome)
     }
 
     @MainActor
@@ -178,8 +209,31 @@ enum ChatGPTAccount {
         return fresh
     }
 
+    /// Removes the SIWC OAuth tokens while keeping the persisted `ext_agent_host_id` and
+    /// `oaiapp_*` `client_id` so reconnecting reuses the same OpenAI app registration (#1065).
     static func signOut(service: String = ModelKeys.defaultService) throws {
         try ModelKeys.removeChatGPTSignIn(service: service)
+    }
+
+    /// Signs out only the Codex Live Voice (Codex V3) credentials, leaving any SIWC text
+    /// credential untouched. Skips launching the Codex runtime when no Codex items exist.
+    @MainActor
+    static func signOutCodexVoice(
+        voice: CodexVoice = .shared,
+        codexService: String = CodexAccount.defaultService,
+        codexHome: URL = CodexAccount.home
+    ) async throws {
+        let hasCodexItems = ((try? Keychain.readAll(service: codexService)) ?? [])
+            .contains { $0.account.hasPrefix("cli|") }
+        guard hasCodexItems || voice.isRunning else { return }
+
+        CodexAccount.beginSignOut()
+        defer { CodexAccount.endSignOut() }
+
+        try CodexAccount.clearLegacyCredentials(service: codexService, home: codexHome)
+        try await voice.signOut()
+        try CodexAccount.clearStoredCredentials(service: codexService)
+        ModelKeys.saved += 1
     }
 
     @MainActor
@@ -189,12 +243,7 @@ enum ChatGPTAccount {
         codexHome: URL = CodexAccount.home,
         modelKeysService: String = ModelKeys.defaultService
     ) async throws {
-        CodexAccount.beginSignOut()
-        defer { CodexAccount.endSignOut() }
-
-        try CodexAccount.clearLegacyCredentials(service: codexService, home: codexHome)
-        try await voice.signOut()
-        try CodexAccount.clearStoredCredentials(service: codexService)
+        try await signOutCodexVoice(voice: voice, codexService: codexService, codexHome: codexHome)
         try signOut(service: modelKeysService)
     }
 
@@ -215,10 +264,17 @@ enum ChatGPTAccount {
         } else {
             task = Task {
                 defer { if renewal?.service == service && renewal?.stored == stored { renewal = nil } }
-                guard let fresh = try? await refreshOpenAIChatGPTToken(credential),
-                      ModelKeys.key(.chatgpt, service: service) == stored else { return nil }
-                do { try save(fresh, service: service); return fresh.access }
-                catch { return nil }
+                do {
+                    let fresh = try await refreshOpenAIChatGPTToken(credential)
+                    guard ModelKeys.key(.chatgpt, service: service) == stored else { return nil }
+                    try save(fresh, service: service)
+                    return fresh.access
+                } catch {
+                    if ChatGPTSIWCOAuth.isInvalidClientErrorText(error.localizedDescription) {
+                        try? ChatGPTSIWCOAuth.clearClientID(service: service)
+                    }
+                    return nil
+                }
             }
             renewal = (service, stored, task)
         }
@@ -229,11 +285,20 @@ enum ChatGPTAccount {
 }
 
 struct ChatGPTSignIn: View {
+    enum Mode: Equatable {
+        /// Primary pure-Swift Sign in with ChatGPT for text chat, decisions, naming, Fast Voice, and dictation.
+        case text
+        /// On-demand Codex authorization for native ChatGPT Live Voice (Codex V3).
+        case codexVoice
+    }
+
     @Environment(\.dismiss) private var dismiss
+    var mode: Mode = .text
     var onSignedIn: () -> Void = {}
     @State private var working = false
     @State private var problem: String?
     @State private var browser: ChatGPTBrowserSession?
+    @State private var signInTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -254,21 +319,36 @@ struct ChatGPTSignIn: View {
                 } else {
                     Section {
                         HStack {
-                            Button("Continue with ChatGPT") { authorize(.browser(openBrowser)) }
-                                .disabled(working)
-                                .accessibilityIdentifier("chatgpt.sign-in.browser")
+                            Button("Continue with ChatGPT") {
+                                if mode == .codexVoice {
+                                    authorizeCodex(.browser(openCodexBrowser))
+                                } else {
+                                    authorizeSIWC()
+                                }
+                            }
+                            .disabled(working)
+                            .accessibilityIdentifier("chatgpt.sign-in.browser")
                             if working {
                                 Spacer()
                                 ProgressView()
                             }
                         }
                     } footer: {
-                        Text("Use your ChatGPT subscription for text chat and live voice. Your sign-in stays in this iPhone’s Keychain.")
-                            .settingsFooter()
+                        if mode == .codexVoice {
+                            Text("Authorize ChatGPT Live Voice to talk with Poki using your ChatGPT subscription. Your sign-in stays in this iPhone’s Keychain.")
+                                .settingsFooter()
+                        } else {
+                            Text("Use your ChatGPT subscription for text chat. Live voice can be authorized separately. Your sign-in stays in this iPhone’s Keychain.")
+                                .settingsFooter()
+                        }
                     }
                     Section {
                         DisclosureGroup("Other Sign-In Methods") {
-                            Button("Use a Device Code") { authorize(.deviceCode) }
+                            if mode == .text {
+                                Button("Authorize Live Voice") { authorizeCodex(.browser(openCodexBrowser)) }
+                                    .accessibilityIdentifier("chatgpt.sign-in.codex-browser")
+                            }
+                            Button("Use a Device Code") { authorizeCodex(.deviceCode) }
                                 .accessibilityIdentifier("chatgpt.sign-in.device-code")
                         }
                         .disabled(working)
@@ -276,7 +356,11 @@ struct ChatGPTSignIn: View {
                     }
                 }
                 if let problem { Text(verbatim: problem).foregroundStyle(Color(.systemRed)) }
-                if ChatGPTAccount.signedIn {
+                if mode == .codexVoice {
+                    if ChatGPTAccount.hasCodexVoiceCredential {
+                        Section { Button("Sign Out of Live Voice", role: .destructive, action: signOutVoiceOnly).disabled(working) }
+                    }
+                } else if ChatGPTAccount.signedIn {
                     Section { Button("Sign Out", role: .destructive, action: signOut).disabled(working) }
                 }
             }
@@ -288,24 +372,28 @@ struct ChatGPTSignIn: View {
     }
 
     private func cancel() {
+        signInTask?.cancel()
+        signInTask = nil
         closeBrowser()
         CodexVoice.shared.cancelLogin()
         dismiss()
     }
 
-    private func authorize(_ method: CodexVoice.LoginMethod) {
+    private func authorizeSIWC() {
         guard !working else { return }
         problem = nil
         working = true
-        Task {
+        signInTask = Task {
             defer {
                 closeBrowser()
+                signInTask = nil
                 working = false
             }
             do {
-                try await CodexVoice.shared.authorize(method)
-                guard CodexAccount.accessToken != nil else { throw CodexVoice.Failure.signIn }
-                try? ChatGPTAccount.signOut()
+                _ = try await ChatGPTSIWCOAuth.signIn(
+                    openBrowser: openSIWCBrowser,
+                    closeBrowser: closeBrowser
+                )
                 ModelKeys.selectedProvider = .chatgpt
                 // The plan's model list is read now, not after a failed read's wait.
                 ModelCatalog.clearFailures(.chatgpt)
@@ -321,7 +409,47 @@ struct ChatGPTSignIn: View {
         }
     }
 
-    private func openBrowser(_ url: URL) throws {
+    private func authorizeCodex(_ method: CodexVoice.LoginMethod) {
+        guard !working else { return }
+        problem = nil
+        working = true
+        signInTask = Task {
+            defer {
+                closeBrowser()
+                signInTask = nil
+                working = false
+            }
+            do {
+                try await CodexVoice.shared.authorize(method)
+                guard CodexAccount.accessToken != nil else { throw CodexVoice.Failure.signIn }
+                if mode == .text || !ModelKeys.hasUsableKey {
+                    ModelKeys.selectedProvider = .chatgpt
+                } else {
+                    ModelKeys.saved += 1
+                }
+                // The plan's model list is read now, not after a failed read's wait.
+                ModelCatalog.clearFailures(.chatgpt)
+                Task { await ModelCatalog.refreshStale() }
+                closeBrowser()
+                onSignedIn()
+                dismiss()
+            } catch is CancellationError {
+                return
+            } catch {
+                problem = AppLocalization.text("Could not sign in to ChatGPT. Try again.")
+            }
+        }
+    }
+
+    private func openSIWCBrowser(_ url: URL, onClose: @escaping @MainActor (ChatGPTBrowserSession.Outcome) -> Void) throws {
+        guard let anchor = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows).first(where: \.isKeyWindow) else { throw ChatGPTSIWCOAuth.Failure.browserUnavailable }
+        let next = ChatGPTBrowserSession(anchor: anchor)
+        browser = next
+        try next.open(url, onClose: onClose)
+    }
+
+    private func openCodexBrowser(_ url: URL) throws {
         guard let anchor = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
             .flatMap(\.windows).first(where: \.isKeyWindow) else { throw CodexVoice.Failure.signIn }
         let next = ChatGPTBrowserSession(anchor: anchor)
@@ -351,13 +479,27 @@ struct ChatGPTSignIn: View {
             }
         }
     }
+
+    private func signOutVoiceOnly() {
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                try await ChatGPTAccount.signOutCodexVoice()
+                dismiss()
+            } catch {
+                problem = AppLocalization.text("Could not sign out of ChatGPT. Try again.")
+            }
+        }
+    }
 }
 
 @MainActor
 final class ChatGPTBrowserSession: NSObject, ASWebAuthenticationPresentationContextProviding {
-    /// The iOS build of the Codex sign-in server sends the browser here once the token exchange ends,
-    /// on success and on failure. OpenAI only accepts the http loopback redirect for this client.
-    static let callbackScheme = "poki-chatgpt"
+    /// Both the pure-Swift SIWC callback listener and the Codex sign-in server redirect the
+    /// browser here once the callback completes, on success and on failure. OpenAI only accepts
+    /// the http loopback redirect for these clients.
+    nonisolated static let callbackScheme = "poki-chatgpt"
 
     enum Outcome: Equatable { case returned, cancelled, failed }
 

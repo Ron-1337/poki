@@ -255,7 +255,11 @@ private struct AccountDetail: View {
                     if !ModelAccounts.canChat(provider) {
                         Text("Poki keeps this key; chatting with \(provider.name) comes in an update.")
                     } else if provider == .chatgpt {
-                        Text("Poki uses this ChatGPT sign-in for both text chat and live voice.")
+                        if ChatGPTAccount.hasCodexVoiceCredential {
+                            Text("Signed in for text chat and ChatGPT Live Voice.")
+                        } else {
+                            Text("Signed in for text chat. Authorize Live Voice separately to use ChatGPT’s native live voice.")
+                        }
                     } else if !ModelAccounts.canTalkLive(provider) {
                         Text("Live voice runs on OpenAI, Gemini, ChatGPT, or a custom endpoint with the Realtime API.")
                     }
@@ -311,20 +315,32 @@ private struct AccountDetail: View {
     }
 }
 
-/// Provider › ChatGPT › Live Voice: status and official ChatGPT voice selection.
+/// Provider › ChatGPT › Live Voice: status, on-demand Codex voice authorization, and official ChatGPT voice selection.
 struct ChatGPTLiveVoiceFeature: View {
     @State private var version = ModelKeys.saved
+    @State private var authorizing = false
+    @State private var signingOut = false
+    @State private var signOutFailed = false
 
-    static func statusText(activeLabel: String? = nil) -> String {
-        let status = ModelAccounts.chatGPTVoiceStatus()
+    static func statusText(activeLabel: String? = nil, storage: PokiStorage = .live) -> String {
+        guard ChatGPTAccount.hasCodexVoiceCredential(storage: storage) else {
+            return AppLocalization.text(LocalizedStringResource("Not Authorized"))
+        }
+        let status = ModelAccounts.chatGPTVoiceStatus(storage: storage)
         if status == .active, let activeLabel { return activeLabel }
         return AppLocalization.text(status.label)
     }
 
     var body: some View {
+        let hasVoiceCredential = ChatGPTAccount.hasCodexVoiceCredential
         Form {
             Section {
                 LabeledContent("Status", value: Self.statusText())
+                Button(hasVoiceCredential ? "Sign In Again" : "Authorize Live Voice") {
+                    authorizing = true
+                }
+                .disabled(signingOut)
+                .accessibilityIdentifier("chatgptLiveVoice.authorize")
                 NavigationLink {
                     LiveVoicePickerView(route: .chatgpt)
                 } label: {
@@ -337,9 +353,31 @@ struct ChatGPTLiveVoiceFeature: View {
                 .accessibilityIdentifier("chatgptLiveVoice.voicePicker")
             } footer: {
                 Group {
-                    Text("Poki uses this ChatGPT sign-in for live voice when ChatGPT is selected as your chat account. Choose from ChatGPT’s official voices.")
+                    if hasVoiceCredential {
+                        Text("Poki uses ChatGPT Live Voice when ChatGPT is selected as your chat or voice account. Choose from ChatGPT’s official voices.")
+                    } else {
+                        Text("Text chat is signed in. Authorize ChatGPT Live Voice separately to talk with Poki using your ChatGPT plan.")
+                    }
                 }
                 .settingsFooter()
+            }
+            if hasVoiceCredential {
+                Section {
+                    Button("Sign Out of Live Voice", role: .destructive) {
+                        signingOut = true
+                        Task {
+                            defer { signingOut = false }
+                            do {
+                                try await ChatGPTAccount.signOutCodexVoice()
+                                version = ModelKeys.saved
+                            } catch {
+                                signOutFailed = true
+                            }
+                        }
+                    }
+                    .disabled(signingOut)
+                    .accessibilityIdentifier("chatgptLiveVoice.signOut")
+                }
             }
         }
         .background { Color.clear.accessibilityHidden(true).id(version) }
@@ -347,6 +385,12 @@ struct ChatGPTLiveVoiceFeature: View {
         .navigationTitle(AppLocalization.text("Live Voice"))
         .navigationBarTitleDisplayMode(.inline)
         .onReceive(NotificationCenter.default.publisher(for: ModelKeys.changed)) { _ in version = ModelKeys.saved }
+        .sheet(isPresented: $authorizing, onDismiss: { version = ModelKeys.saved }) {
+            ChatGPTSignIn(mode: .codexVoice).outsideStartFlow()
+        }
+        .alert("Could not sign out of ChatGPT. Try again.", isPresented: $signOutFailed) {
+            Button("OK", role: .cancel) {}
+        }
     }
 }
 

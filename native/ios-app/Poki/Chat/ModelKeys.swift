@@ -95,8 +95,8 @@ enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
             ChatModelChoice(id: "gpt-6.1-sol", name: "GPT-6.1 Sol"),
         ]
         // The ChatGPT plan's models (GPT-6.2 is in Plus, Pro, Enterprise and Edu plans); gpt-6.1-terra is
-        // also Poki Agent's default on the Mac (agent/model-config.mjs). A Codex sign-in adds the plan's
-        // current list (`ModelCatalog.codexModelsRequest`).
+        // also Poki Agent's default on the Mac (agent/model-config.mjs). Sign in with ChatGPT reads the
+        // plan's current list via `ModelCatalog.siwcModelsRequest` (or `codexModelsRequest` on Codex fallback).
         case .chatgpt: [
             ChatModelChoice(id: "gpt-6.1-terra", name: "ChatGPT GPT-6.1 Terra"),
             ChatModelChoice(id: "gpt-6.2-sol", name: "ChatGPT GPT-6.2 Sol"),
@@ -232,9 +232,15 @@ enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
                  codexService: String? = nil, codexHome: URL? = nil,
                  storage: PokiStorage? = nil) -> Model? {
         let resolvedStorage = storage ?? .live
+        let resolvedModelKeysService = storage?.keychainService ?? ModelKeys.defaultService
         let resolvedCodexService = codexService ?? storage?.codexService ?? CodexAccount.defaultService
         let resolvedCodexHome = codexHome ?? storage?.codexHome ?? CodexAccount.home
-        let provider = self == .chatgpt && CodexAccount.readAccessToken(service: resolvedCodexService, home: resolvedCodexHome) != nil ? "openai-codex" : piProvider
+        // Prefer pure-Swift SIWC (`openai` -> api.openai.com/v1/responses) whenever an SIWC
+        // credential is present; fall back to `openai-codex` only when no SIWC credential exists.
+        let usesCodexFallback = self == .chatgpt
+            && !ChatGPTAccount.hasSIWCCredential(service: resolvedModelKeysService)
+            && CodexAccount.readAccessToken(service: resolvedCodexService, home: resolvedCodexHome) != nil
+        let provider = usesCodexFallback ? "openai-codex" : piProvider
         guard let piProvider = provider else { return nil }
         if self == .custom {
             if let customURL {

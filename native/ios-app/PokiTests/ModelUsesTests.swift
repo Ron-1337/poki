@@ -1,4 +1,5 @@
 @testable import Poki
+import PiSwiftAI
 import XCTest
 import SwiftUI
 import UIKit
@@ -83,6 +84,56 @@ final class ModelUsesTests: XCTestCase {
         fixture.defaults.set(ModelProvider.openai.rawValue, forKey: "chat.provider")
         XCTAssertEqual(ModelAccounts.chatGPTVoiceStatus(storage: storage), .off)
         XCTAssertFalse(ProviderRef.account(.chatgpt).uses.contains(.voice))
+    }
+
+    func testSIWCOnlySignInMarksTextReadyWhileLiveVoiceRemainsUnauthorized() throws {
+        let fixture = try IsolatedTestStorage(prefix: "siwc-ui-status")
+        defer { XCTAssertNoThrow(try fixture.tearDown()) }
+        let storage = fixture.storage
+
+        try ChatGPTAccount.save(
+            OAuthCredentials(
+                refresh: "siwc-only-refresh",
+                access: "siwc-only-access",
+                expires: Date().addingTimeInterval(3600).timeIntervalSince1970 * 1000,
+                clientId: "oaiapp_siwc_only"
+            ),
+            service: storage.keychainService
+        )
+        ModelKeys.setSelectedProvider(.chatgpt, in: storage)
+
+        XCTAssertTrue(ChatGPTAccount.isSignedIn(storage: storage))
+        XCTAssertTrue(ChatGPTAccount.hasSIWCCredential(storage: storage))
+        XCTAssertFalse(ChatGPTAccount.hasCodexVoiceCredential(storage: storage))
+        XCTAssertTrue(ModelAccounts.isSetUp(.chatgpt, storage: storage))
+        XCTAssertTrue(ModelKeys.hasUsableKey(in: storage))
+
+        // Live Voice must NOT report active when only SIWC is signed in.
+        XCTAssertEqual(ModelAccounts.chatGPTVoiceStatus(storage: storage), .signInAgain)
+        XCTAssertEqual(
+            ChatGPTLiveVoiceFeature.statusText(activeLabel: "Cove", storage: storage),
+            AppLocalization.text(LocalizedStringResource("Not Authorized"))
+        )
+        XCTAssertFalse(
+            ModelPicks.groups(.voice, storage: storage).flatMap(\.items).contains { $0.pick == .chatgptVoice }
+        )
+        XCTAssertNotEqual(ModelPicks.current(.voice, storage: storage), .chatgptVoice)
+
+        let voiceModel = VoiceModel(
+            clearTap: { _, _, _ in .clear },
+            phoneTool: { _, _, _ in ("", false, nil) },
+            codex: CodexVoice(storage: storage),
+            storage: storage
+        )
+        XCTAssertFalse(voiceModel.usesChatGPTSubscription)
+
+        // Authorizing Codex Live Voice activates native Live Voice without breaking SIWC text.
+        try fixture.seedCodexCredential()
+        XCTAssertTrue(ChatGPTAccount.hasSIWCCredential(storage: storage))
+        XCTAssertTrue(ChatGPTAccount.hasCodexVoiceCredential(storage: storage))
+        XCTAssertEqual(ModelAccounts.chatGPTVoiceStatus(storage: storage), .active)
+        XCTAssertEqual(ChatGPTLiveVoiceFeature.statusText(activeLabel: "Cove", storage: storage), "Cove")
+        XCTAssertTrue(voiceModel.usesChatGPTSubscription)
     }
 
     /// Custom decisions were retired when custom providers gained their own pages.

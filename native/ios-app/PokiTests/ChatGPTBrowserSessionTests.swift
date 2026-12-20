@@ -30,4 +30,17 @@ final class ChatGPTBrowserSessionTests: XCTestCase {
         XCTAssertTrue(text.contains("\(ChatGPTBrowserSession.callbackScheme)://signed-in\".to_string()"))
         XCTAssertTrue(text.contains("url=\(ChatGPTBrowserSession.callbackScheme)://signed-in?error=1"))
     }
+
+    func testCallbackSchemeMatchesThePureSwiftSIWCLoopbackRedirect() {
+        XCTAssertEqual(ChatGPTSIWCOAuth.callbackSuccessLocation, "\(ChatGPTBrowserSession.callbackScheme)://signed-in")
+        XCTAssertEqual(ChatGPTSIWCOAuth.callbackErrorLocation, "\(ChatGPTBrowserSession.callbackScheme)://signed-in?error=1")
+        XCTAssertEqual(
+            ChatGPTBrowserSession.outcome(callbackURL: URL(string: ChatGPTSIWCOAuth.callbackSuccessLocation), error: nil),
+            .returned
+        )
+        XCTAssertEqual(
+            ChatGPTBrowserSession.outcome(callbackURL: URL(string: ChatGPTSIWCOAuth.callbackErrorLocation), error: nil),
+            .returned
+        )
+    }
 }

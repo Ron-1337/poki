@@ -2150,6 +2150,32 @@ final class FastVoiceActions {
 
     // MARK: - Live PiSwiftAI Streaming Adapter
 
+    /// Builds the provider HTTP transport for Fast Voice, mounting `ChatGPTAccount.ResponsesClient`
+    /// across both SIWC (`openai`) and Codex (`openai-codex`) ChatGPT sign-in paths so 401 handling,
+    /// safe retries, and error redaction stay consistent.
+    nonisolated static func httpClient(
+        for provider: ModelProvider,
+        model: PiSwiftAI.Model,
+        sessionID: String,
+        env: [String: String]? = nil
+    ) -> (any ProviderHTTPClient)? {
+        var client: (any ProviderHTTPClient)?
+        if provider == .custom {
+            client = CustomEndpointClient(for: model, sessionID: sessionID)
+        }
+        if provider.signsIn {
+            client = ChatGPTAccount.ResponsesClient(
+                transport: DefaultProviderHTTPClient(env: env)
+            )
+        }
+        if model.api == .googleGenerativeAI {
+            client = GeminiRetryTransport(
+                underlying: client ?? DefaultProviderHTTPClient(env: env)
+            )
+        }
+        return client
+    }
+
     private static func liveStreamTurn(
         selection: FastVoiceModelSelection,
         systemPrompt: String,
@@ -2199,17 +2225,14 @@ final class FastVoiceActions {
         options.headers = openCodeSessionHeaders(model: model, sessionId: sessionID, headers: options.headers)
         if provider == .custom {
             options.identity = PiLoop.clientIdentity()
-            options.httpClient = CustomEndpointClient(for: model, sessionID: sessionID)
         }
-        if provider.signsIn, model.provider == "openai-codex" {
-            options.httpClient = ChatGPTAccount.ResponsesClient(
-                transport: DefaultProviderHTTPClient(env: options.env)
-            )
-        }
+        options.httpClient = Self.httpClient(
+            for: provider,
+            model: model,
+            sessionID: sessionID,
+            env: options.env
+        )
         if model.api == .googleGenerativeAI {
-            options.httpClient = GeminiRetryTransport(
-                underlying: options.httpClient ?? DefaultProviderHTTPClient(env: options.env)
-            )
             let googleOpts = PiLoop.RequestOptions(
                 thinkingLevel: selection.thinkingLevel,
                 maxToolResultImages: 1,

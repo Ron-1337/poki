@@ -571,7 +571,7 @@ final class PiLoop {
                         }
                     }
                 }
-                if provider.signsIn, model.provider == "openai-codex" {
+                if provider.signsIn {
                     options.httpClient = ChatGPTAccount.ResponsesClient(transport: DefaultProviderHTTPClient(env: options.env))
                 }
                 let diagnosticClient = LocalModelDiagnosticHTTPClient(

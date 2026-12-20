@@ -323,7 +323,7 @@ struct RootView: View {
                     openLiveVoice()
                 }
             }) {
-                ChatGPTSignIn { resumeVoiceAfterSignIn = true }
+                ChatGPTSignIn(mode: .codexVoice) { resumeVoiceAfterSignIn = true }
             }
             .onChange(of: PokiEntry.shared.pending, initial: true) { takeEntry() }
             .onChange(of: LocalHistory.shared.openSettings, initial: true) { _, open in

@@ -132,7 +132,7 @@ enum ModelCatalog {
         }
         let request: URLRequest?
         if provider == .chatgpt {
-            request = await ChatGPTAccount.codexAccessToken(service: storage.codexService, home: storage.codexHome).flatMap(codexModelsRequest)
+            request = await chatGPTModelsRequest(storage: storage)
         } else {
             request = self.request(provider, storage: storage)
         }
@@ -227,11 +227,11 @@ enum ModelCatalog {
     static let listLifetime: TimeInterval = 24 * 60 * 60
 
     /// The providers whose model list Poki reads for the owner: those with a key, ChatGPT once signed in
-    /// to Codex, and custom providers with an address.
+    /// (SIWC or Codex), and custom providers with an address.
     static func listable(storage: PokiStorage = .live) -> [ModelProvider] {
         ModelProvider.allCases.filter { provider in
             switch provider {
-            case .chatgpt: CodexAccount.hasStoredCredential(service: storage.codexService, home: storage.codexHome)
+            case .chatgpt: ChatGPTAccount.isSignedIn(storage: storage)
             case .custom: !CustomProviders.all(in: storage).isEmpty
             default: ModelKeys.hasKey(provider, storage: storage)
             }
@@ -442,7 +442,7 @@ enum ModelCatalog {
         case .custom:
             return try? customRequest(address: ModelKeys.customURL(in: storage), key: key)
         case .chatgpt:
-            // Read with the Codex sign-in's token (`codexModelsRequest`), which needs a refresh first.
+            // Read with the refreshed SIWC or Codex token (`chatGPTModelsRequest`).
             return nil
         }
         request.timeoutInterval = 15
@@ -452,6 +452,27 @@ enum ModelCatalog {
     private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest) async -> URLRequest? { nil }
+    }
+
+    /// Resolves the ChatGPT model list request, preferring Sign in with ChatGPT (`GET /v1/models`
+    /// after refreshing the SIWC access token) and falling back to Codex when only Codex is signed in.
+    @MainActor
+    static func chatGPTModelsRequest(storage: PokiStorage = .live) async -> URLRequest? {
+        if ChatGPTAccount.hasSIWCCredential(storage: storage) {
+            return await ChatGPTAccount.accessToken(service: storage.keychainService).flatMap(siwcModelsRequest)
+        }
+        return await ChatGPTAccount.codexAccessToken(service: storage.codexService, home: storage.codexHome)
+            .flatMap(codexModelsRequest)
+    }
+
+    /// The ChatGPT plan's model list via Sign in with ChatGPT (OpenAI API, sent only to api.openai.com).
+    static func siwcModelsRequest(accessToken: String) -> URLRequest? {
+        let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return nil }
+        var request = URLRequest(url: URL(string: "https://api.openai.com/v1/models")!)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 15
+        return request
     }
 
     /// The Codex client version Poki's list request names; Codex answers with the models that version

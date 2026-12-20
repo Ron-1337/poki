@@ -54,6 +54,7 @@ final class CodexVoice: SubscriptionVoice {
     @ObservationIgnored private var pending: [String: Pending] = [:]
     @ObservationIgnored private var completed: [String: Result<JSON, any Error>] = [:]
     @ObservationIgnored private var running = false
+    var isRunning: Bool { running }
     @ObservationIgnored private var needsAccountReload = false
     @ObservationIgnored private var active: UUID?
     @ObservationIgnored private var loginAttempt: UUID?
